@@ -1,11 +1,7 @@
-"""
-loader.py - задача 1 (подготовка данных).
-Читает 6 CSV-выгрузок, приводит записи к общему формату и кладёт в SQLite.
 
-Запуск:   python loader.py <папка_с_csv> [файл_базы.db]
-Результат: таблицы source_rows (исходные строки), records (общий формат),
-           load_issues (значения, которые не удалось привести к формату).
-"""
+#Читает 6 CSV-выгрузок, приводит записи к общему формату и кладёт в SQLite.
+
+
 import io
 import json
 import re
@@ -18,16 +14,22 @@ from pathlib import Path
 
 import pandas as pd
 
-# ---------------------------------------------------------------------------
+
 # 1. Соответствие полей: общее поле -> колонка в выгрузке.
-#    Это единственное место, где оно описано (Excel-таблица строится отсюда же).
-# ---------------------------------------------------------------------------
+#    Это единственное место в коде, где оно описано.
+#    Та же информация оформлена в таблице field_mapping.xlsx.
+#    Если у выгрузки нет какой-то колонки, общее поле просто не указано
+#    (в базе там будет NULL).
+
+# Список общих полей: единый набор колонок, к которому приводятся все выгрузки.
 COMMON_FIELDS = [
     "global_id_norm", "fo2_id", "deal_no_norm", "amount", "currency",
     "trade_date", "maturity_date", "report_date", "review_date",
-    "valuation_date", "cashflow_date", "leg", "counterparty_inn",
+    "valuation_date", "cashflow_date", "leg", "counterparty_inn"
 ]
 
+# Для каждой выгрузки: буква системы, колонка с локальным ID
+# и словарь «общее поле -> название колонки в этой выгрузке».
 SOURCES = {
     "FO1": {"system": "A", "local_id": "fo1_deal_id", "fields": {
         "global_id_norm": "global_id", "fo2_id": "fo2_ref_id",
@@ -61,17 +63,19 @@ SOURCES = {
 }
 
 
-# ---------------------------------------------------------------------------
 # 2. Нормализаторы. Правило: пустое значение -> None (это не ошибка),
 #    непустое, но не распознанное -> ValueError (попадёт в load_issues).
-# ---------------------------------------------------------------------------
+
 def clean(value):
-    """Убирает \\r и пробелы по краям; пустая строка -> None."""
+    """Убирает \\r и пробелы по краям; пустая строка -> None.
+    Вызывается для каждого значения перед нормализацией."""
     value = str(value).replace("\r", "").strip()
     return value or None
 
 
 def norm_global_id(raw):
+    """Приводит Global ID к виду GID-xxxxxxxx (8 hex-символов, нижний регистр).
+    Принимает GID-..., gid:... и просто 8 символов. Остальное - ошибка."""
     # GID-8eb51edf, gid:8eb51edf, 8EB51EDF -> GID-8eb51edf
     m = re.fullmatch(r"(?:gid[-:])?([0-9a-f]{8})", raw, re.IGNORECASE)
     if not m:  # например "3,69E+08" - Excel испортил ID
@@ -80,6 +84,8 @@ def norm_global_id(raw):
 
 
 def norm_fo2_id(raw):
+    """Проверяет ID сделки FO2: должен быть вида f2_xxxxxxxx.
+    Заглушки (f2_missing_...) и ID без «_» считаются нераспознанными."""
     raw = raw.lower()
     if not re.fullmatch(r"f2_[0-9a-f]{8}", raw):  # f2_missing_..., f25454edea6
         raise ValueError(raw)
@@ -87,7 +93,9 @@ def norm_fo2_id(raw):
 
 
 def norm_deal_no(raw):
-    # D-001090, d001090 -> D001090 (ведущие нули сохраняем)
+    """Приводит номер сделки к виду D + цифры: убирает дефис и пробелы,
+    делает заглавными. Ведущие нули сохраняются (номер - это строка)."""
+    # D-001090, d001090 -> D001090
     value = re.sub(r"[-\s]", "", raw).upper()
     if not re.fullmatch(r"D\d+", value):
         raise ValueError(raw)
@@ -95,6 +103,8 @@ def norm_deal_no(raw):
 
 
 def norm_amount(raw):
+    """Превращает сумму в Decimal с двумя знаками: запятая -> точка.
+    Decimal нужен для денег, чтобы не было ошибок округления как у float."""
     # "25877391,98" -> Decimal("25877391.98")
     try:
         return Decimal(raw.replace(" ", "").replace(",", ".")).quantize(Decimal("0.01"))
@@ -103,27 +113,34 @@ def norm_amount(raw):
 
 
 def norm_date(raw):
-    return datetime.strptime(raw, "%Y-%m-%d").date().isoformat()  # ValueError, если дата битая
+    """Проверяет дату формата ГГГГ-ММ-ДД и возвращает её строкой.
+    Если дата битая, strptime сам вызовет ValueError."""
+    return datetime.strptime(raw, "%Y-%m-%d").date().isoformat()
 
 
 def norm_currency(raw):
+    """Код валюты: ровно 3 буквы, приводится к заглавным (rub -> RUB)."""
     if not re.fullmatch(r"[A-Za-z]{3}", raw):
         raise ValueError(raw)
     return raw.upper()
 
 
 def norm_leg(raw):
+    """Часть сделки: только BUY или SELL (регистр не важен)."""
     if raw.upper() not in ("BUY", "SELL"):
         raise ValueError(raw)
     return raw.upper()
 
 
 def norm_inn(raw):
+    """ИНН контрагента: 10-12 цифр. Остаётся строкой, чтобы не потерять
+    ведущие нули."""
     if not re.fullmatch(r"\d{10,12}", raw):
         raise ValueError(raw)
     return raw  # текстом, чтобы не потерять ведущие нули
 
 
+# Какая функция нормализует какое общее поле.
 NORMALIZERS = {
     "global_id_norm": norm_global_id, "fo2_id": norm_fo2_id,
     "deal_no_norm": norm_deal_no, "amount": norm_amount,
@@ -133,12 +150,14 @@ NORMALIZERS = {
 }
 
 
-# ---------------------------------------------------------------------------
+
 # 3. Чтение и преобразование
-# ---------------------------------------------------------------------------
+
 def read_csv(path):
-    """В выгрузках строки заканчиваются на \\r\\r\\n, поэтому \\r выбрасываем заранее.
-    Всё читаем как текст: pandas не должен сам решать, что такое число."""
+    """Читает один CSV в таблицу pandas, все значения как текст.
+    В выгрузках строки заканчиваются на \\r\\r\\n, поэтому \\r выбрасываем заранее.
+    Всё читаем как текст: pandas не должен сам решать, что такое число
+    (иначе потеряются ведущие нули, а пустое станет NaN)."""
     text = Path(path).read_text(encoding="utf-8-sig").replace("\r", "")
     df = pd.read_csv(io.StringIO(text), dtype=str, keep_default_na=False)
     df.columns = [c.strip() for c in df.columns]
@@ -146,7 +165,9 @@ def read_csv(path):
 
 
 def convert_row(cfg, row):
-    """Одна строка выгрузки -> (запись в общем формате, список проблем)."""
+    """Одна строка выгрузки -> (запись в общем формате, список проблем).
+    Берёт из строки нужные колонки по SOURCES, нормализует каждое значение.
+    Что не удалось распознать, попадает в список проблем, а в записи остаётся None."""
     fields, issues = cfg["fields"], []
     rec = {name: None for name in COMMON_FIELDS}
     for name, column in fields.items():
@@ -158,10 +179,14 @@ def convert_row(cfg, row):
         except ValueError:
             issues.append((name, raw))
     # global_id заполнен, но не распознан -> raw_id_corrupted
+    # (пустой ID не считается битым, это просто «нет данных»)
     rec["raw_id_corrupted"] = any(field == "global_id_norm" for field, _ in issues)
     return rec, issues
 
 
+# Схема базы. DROP в начале: каждый запуск пересоздаёт базу с нуля.
+# source_rows - исходные строки как есть; records - то же в общем формате;
+# load_issues - что не удалось привести к формату. Индексы ускоряют поиск по ID.
 SCHEMA = """
 DROP TABLE IF EXISTS load_issues; DROP TABLE IF EXISTS records; DROP TABLE IF EXISTS source_rows;
 CREATE TABLE source_rows (
@@ -181,7 +206,9 @@ CREATE INDEX idx_rec_fo2 ON records(fo2_id);
 
 
 def load_all(data_dir, db_path):
-    """Загружает все выгрузки в SQLite. Возвращает статистику."""
+    """Главная функция: загружает все выгрузки в SQLite. Возвращает статистику.
+    Для каждой строки пишет три вещи: оригинал (source_rows), нормализованную
+    запись (records) и найденные проблемы (load_issues)."""
     con = sqlite3.connect(db_path)
     con.executescript(SCHEMA)
     row_id, stats = 0, {}
@@ -213,6 +240,7 @@ def load_all(data_dir, db_path):
     return stats
 
 
+# Запуск из командной строки: загрузка + печать статистики и времени.
 if __name__ == "__main__":
     data_dir = sys.argv[1] if len(sys.argv) > 1 else "data"
     db_path = sys.argv[2] if len(sys.argv) > 2 else "global_id.db"
